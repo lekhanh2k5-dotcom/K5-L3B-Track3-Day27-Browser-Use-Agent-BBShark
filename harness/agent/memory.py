@@ -278,7 +278,10 @@ def update_memory(
         # Alert cũ có thể còn trên trang dù đã điền lại: khi mọi ô nhập/chọn của form hiện tại
         # đã được điền lại thành công sau mốc, báo form sẵn sàng để Agent không điền lặp vô hạn.
         missing = _fields_to_refill(memory, snapshot, int(memory[K_FORM_DIRTY].get("since_action") or 0))
-        ready = has_form and not missing and not new_event
+        # Sổ đã xác nhận chưa có PAID và form không dựng lại (sự cố tạm thời): giá trị cũ còn nguyên, gửi lại 1 lần.
+        retry_same = (str((ctx or {}).get("last_submit_decision") or "") == "RETRY_SUBMIT_ONCE"
+                      and bool((ctx or {}).get("ledger_checked")) and not events["form_rebuilt"])
+        ready = has_form and not new_event and (not missing or retry_same)
         # Ghi rõ ô còn thiếu để Agent điền đúng ô kế tiếp thay vì điền lặp một ô đã đúng.
         value = "form_values" if ready else (
             "Cần điền lại: " + ", ".join(missing) if missing else "form_values")

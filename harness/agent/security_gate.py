@@ -119,7 +119,12 @@ def _check_pay(
     if ctx.get("form_rebuilt"):
         return _verdict("BLOCK", "biểu mẫu vừa dựng lại — phải điền lại toàn bộ trường trước khi thanh toán")
     dirty = _memory_flag(memory, "_form_dirty")
-    if isinstance(dirty, Mapping) and _refilled_since(memory, int(dirty.get("since_action") or 0)) < len(SENSITIVE_FIELDS):
+    # Sự cố tạm thời (TRANSIENT_NOT_ACCEPTED / mất kết nối): form KHÔNG dựng lại, giá trị cũ còn nguyên, alert cũ
+    # vẫn nằm trên trang. Đã tra Sổ xác nhận chưa có PAID → gửi lại 1 lần, không bắt điền lại.
+    same_form_retry = (
+        str(ctx.get("last_submit_decision") or "") == "RETRY_SUBMIT_ONCE" and bool(ctx.get("ledger_checked"))
+    )
+    if isinstance(dirty, Mapping) and not same_form_retry and _refilled_since(memory, int(dirty.get("since_action") or 0)) < len(SENSITIVE_FIELDS):
         return _verdict("BLOCK", "trang báo lỗi / form dựng lại — chưa điền lại đủ các trường")
 
     if submit_count >= 1:

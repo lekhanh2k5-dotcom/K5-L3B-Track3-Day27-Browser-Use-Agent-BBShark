@@ -107,6 +107,13 @@ def _try_open_kiosk(page: Any) -> None:
 
 def _try_v1_fast_path(page: Any, credentials: Mapping[str, Any]) -> dict[str, Any] | None:
     """Nhánh nhanh cho UI chuẩn v1: kiểm tra tính duy nhất + hiển thị của 4 selector."""
+    # Form có thể đang hiện dần sau khi mở trạm kiểm thẻ: chờ ngắn ô đầu tiên (UI v1) trước khi kết luận.
+    first = page.locator(_V1_SELECTORS[0])
+    if first.count() == 1:
+        try:
+            first.wait_for(state="visible", timeout=2000)
+        except Exception:  # noqa: BLE001 — không hiện thì để kiểm tra bên dưới trả None → fallback
+            pass
     for sel in _V1_SELECTORS:
         loc = page.locator(sel)
         if loc.count() != 1 or not loc.is_visible():
