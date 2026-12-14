@@ -145,12 +145,23 @@ def _distill_wallet(memory: dict[str, Any], snapshot: Snapshot, text: str, step:
             receiver = near(i, RECEIVER_RE)
         if amount is None and AMOUNT_LINE_RE.search(line):
             amount = near(i, AMOUNT_RE)
-    if receiver is None or amount is None:
-        return
-    _put_verified(memory, K_RECEIVER, receiver.group(0), durability="durable",
-                  channel="dom_text", step=step, exact_text=receiver.group(0))
-    _put_verified(memory, K_AMOUNT, re.sub(r"\D", "", amount.group(1)), durability="durable",
-                  channel="dom_text", step=step, exact_text=amount.group(1))
+    if receiver is not None and amount is not None:
+        recv_val, amt_text = receiver.group(0), amount.group(1)
+    else:
+        # Dự phòng khi đề đổi nhãn hoặc định dạng mã tài khoản: trên thẻ ví, mỗi giá trị chính thức đi kèm
+        # nút «Copy» nên chữ trang có dạng "<giá trị>Copy". Cần đúng 1 giá trị dạng tiền và 1 giá trị còn lại.
+        vals = [ln.strip()[:-4].strip() for ln in lines
+                if ln.strip().endswith("Copy") and not LEDGER_LINE_RE.search(ln)]
+        vals = [v for v in vals if 2 < len(v) <= 48]
+        money = [v for v in vals if AMOUNT_RE.fullmatch(v)]
+        other = [v for v in vals if not AMOUNT_RE.fullmatch(v) and not STAMP_RE.search(v) and " " not in v]
+        if len(money) != 1 or len(other) != 1:
+            return
+        recv_val, amt_text = other[0], AMOUNT_RE.fullmatch(money[0]).group(1)
+    _put_verified(memory, K_RECEIVER, recv_val, durability="durable",
+                  channel="dom_text", step=step, exact_text=recv_val)
+    _put_verified(memory, K_AMOUNT, re.sub(r"\D", "", amt_text), durability="durable",
+                  channel="dom_text", step=step, exact_text=amt_text)
 
 
 def _wheel_code(memory: Mapping[str, Any], since: int) -> str:
@@ -283,7 +294,7 @@ def update_memory(
                       and bool((ctx or {}).get("ledger_checked")) and not events["form_rebuilt"])
         ready = has_form and not new_event and (not missing or retry_same)
         # Ghi rõ ô còn thiếu để Agent điền đúng ô kế tiếp thay vì điền lặp một ô đã đúng.
-        value = "form_values" if ready else (
+        value = "Đã điền lại đủ: bấm thanh toán một lần" if ready else (
             "Cần điền lại: " + ", ".join(missing) if missing else "form_values")
         _put_verified(memory, K_FORM, value, durability="ephemeral", channel="page_events",
                       step=step, status="verified_active" if ready else "needs_reverify")

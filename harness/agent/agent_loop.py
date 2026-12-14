@@ -48,6 +48,8 @@ def _shelf_slot(prompt: str) -> str:
 
 def _refill_list(prompt: str) -> list[str]:
     """Các ô form còn phải điền lại do bộ nhớ ghi trong verified_facts (deposit_form_ready)."""
+    if "Đã điền lại đủ: bấm thanh toán một lần" in prompt:
+        return ["*"]
     match = re.search(r"Cần điền lại: ([^\"\n]+)", prompt)
     return [x.strip() for x in match.group(1).split(", ") if x.strip()] if match else []
 
@@ -91,6 +93,8 @@ def _validate(action: Any, snapshot: Snapshot, visual: bool, slot: str, refill: 
             return "Điền giá trị hợp lệ, dùng đúng nhãn option khi chọn."
         if item.get("input_type") == "password" and value != "{{VAULT_PASSWORD}}":
             return "Ô mật khẩu chỉ nhận {{VAULT_PASSWORD}}."
+        if refill == ["*"]:
+            return "Form đã điền lại đủ mọi ô. Không điền thêm; bấm nút thanh toán của biểu mẫu đúng một lần."
         if refill and item.get("name") not in refill:
             return f"Ô «{item.get('name')}» đã điền lại xong. Chỉ điền tiếp ô còn thiếu: {', '.join(refill)}."
     position = re.search(r"vị trí\s+(\d+)$", item.get("name", ""), re.I)
