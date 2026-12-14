@@ -7,6 +7,7 @@ from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
 
+_EXIT_LABEL = re.compile(r"\b(?:cửa|cổng chính)\b", re.I)
 _ROOM_LABELS = {
     "thu_ngan": r"thu ngân|khay ví|sổ giao dịch|thanh toán|nhận cọc|tiền cọc|biên lai",
     "khi_ap": r"khí áp|hồ sơ ấn bản|quy chế bảo quản|bao gói|ngăn tủ|điều khiển tủ",
@@ -45,7 +46,13 @@ def _needs_vision(snapshot: Snapshot, labels: str) -> bool:
 
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     refs = snapshot.get("refs") or []
-    labels = "\n".join(f"{r.get('name', '')} {r.get('region', '')}" for r in refs)
+    # Nhãn cửa có thể chứa tên phòng đích. Chỉ loại khỏi tín hiệu
+    # định tuyến, giữ nguyên snapshot cho các bước quan sát và thao tác.
+    labels = "\n".join(
+        f"{r.get('name', '')} {r.get('region', '')}"
+        for r in refs
+        if not (r.get("role") in ("button", "link") and _EXIT_LABEL.search(r.get("name") or ""))
+    )
     otp = any(r.get("autocomplete") == "one-time-code" for r in refs)
     visual = not otp and _needs_vision(snapshot, labels)
     if otp:
