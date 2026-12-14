@@ -27,7 +27,8 @@ LOCKED_RE = re.compile(r"(đang\s+kh[oó]a|chưa\s+mở)", re.I)
 RECEIVER_LINE_RE = re.compile(r"(nhận\s+cọc|thụ\s+hưởng|nhận\s+tiền|tài\s+khoản\s+nhận)", re.I)
 AMOUNT_LINE_RE = re.compile(r"(mức\s+cọc|tiền\s+cọc\s+quy\s+định|cọc\s+quy\s+định)", re.I)
 LEDGER_LINE_RE = re.compile(r"(\||\bPAID\b|\bFAILED\b|\bPENDING\b|sổ\s+giao\s+dịch)", re.I)
-WHEEL_RE = re.compile(r"^Bánh số \d", re.I)
+WHEEL_RE = re.compile(r"^Bánh số (\d)\s*:\s*(tăng|giảm)", re.I)
+K_STAMPS_SEEN = "_stamps_seen"     # mọi mã tem đã thấy ở cận cảnh, theo thứ tự
 
 
 def _read_page_events(memory: Mapping[str, Any], ctx: Mapping[str, Any] | None = None) -> dict[str, bool]:
@@ -152,41 +153,70 @@ def _distill_wallet(memory: dict[str, Any], snapshot: Snapshot, text: str, step:
                   channel="dom_text", step=step, exact_text=amount.group(1))
 
 
+def _wheel_code(memory: Mapping[str, Any], since: int) -> str:
+    """Suy mã 3 số đang đặt trên ổ khóa từ số lần bấm tăng/giảm từng bánh (nhật ký hành động của hạ tầng)."""
+    log = memory.get("tried_actions_log")
+    if not isinstance(log, list):
+        return ""
+    wheels = {1: 0, 2: 0, 3: 0}
+    for e in log[since:]:
+        if not isinstance(e, Mapping) or not e.get("ok"):
+            continue
+        m = WHEEL_RE.search(str(e.get("name") or ""))
+        if m and int(m.group(1)) in wheels:
+            step = 1 if m.group(2).lower() == "tăng" else -1
+            wheels[int(m.group(1))] = (wheels[int(m.group(1))] + step) % 10
+    return "".join(str(wheels[i]) for i in (1, 2, 3))
+
+
+def _promote_on_room_completed(memory: dict[str, Any], step: int) -> None:
+    """Runtime chỉ chuyển phòng khi ổ khóa thật sự mở → bằng chứng mở khóa cho đúng mã tem khớp tổ hợp số."""
+    lock = memory.get(K_LOCK_ROOM)
+    if not isinstance(lock, dict) or _rooms_completed(memory) <= int(lock.get("rooms_completed", 0)):
+        return
+    seen = [str(x) for x in memory.get(K_STAMPS_SEEN) or [] if STAMP_RE.fullmatch(str(x))]
+    code = _wheel_code(memory, int(lock.get("since_action") or 0))
+    # Hai chữ số cuối tổ hợp = hai chữ số trên mã tem của đúng vật phẩm.
+    match = [st for st in seen if code and st.endswith(code[-2:])]
+    chosen = (match or seen or [""])[-1]
+    if chosen:
+        _put_verified(memory, K_STAMP, chosen, durability="durable",
+                      channel="lock_opened_room_completed", step=step)
+        memory[K_STAMP] = chosen
+    memory.pop(K_LOCK_ROOM, None)
+
+
 def _distill_stamp(memory: dict[str, Any], snapshot: Snapshot, text: str, step: int) -> None:
     """Nhóm A: mã tem chỉ thành sự thật bền khi có bằng chứng mở khóa."""
     statuses = " ".join(str(s) for s in snapshot.get("statuses") or [])
     refs = snapshot.get("refs") or []
-    stamps = STAMP_RE.findall(text) or STAMP_RE.findall(statuses)
+    # Mã tem trong danh sách lựa chọn của biểu mẫu không phải bằng chứng đã cầm vật phẩm.
+    option_values = {str(o).strip() for r in refs for o in (r.get("options") or [])}
+    stamps = [x for x in STAMP_RE.findall(text) if x not in option_values] or STAMP_RE.findall(statuses)
     unlocked = bool(UNLOCKED_RE.search(statuses)) or (
         bool(UNLOCKED_RE.search(text)) and not LOCKED_RE.search(text)
     )
 
-    # Đang đứng trước ổ khóa bánh số: ghi mốc số phòng đã qua để nhận ra khi ổ khóa mở (runtime chuyển phòng).
-    if any(WHEEL_RE.search(str(r.get("name") or "")) for r in refs):
-        memory[K_LOCK_ROOM] = {"rooms_completed": _rooms_completed(memory), "step": step}
+    # Đang đứng trước ổ khóa bánh số: ghi mốc để nhận ra khi ổ khóa mở (runtime chuyển phòng).
+    if any(WHEEL_RE.search(str(r.get("name") or "")) for r in refs) and not isinstance(memory.get(K_LOCK_ROOM), dict):
+        tried = memory.get("tried_actions_log")
+        memory[K_LOCK_ROOM] = {"rooms_completed": _rooms_completed(memory), "step": step,
+                               "since_action": len(tried) if isinstance(tried, list) else 0}
 
     if stamps and unlocked:
         stamp = stamps[-1]
-        line = next((ln for ln in (text + "\n" + statuses).splitlines() if stamp in ln), stamp)
-        _put_verified(memory, K_STAMP, stamp, durability="durable", channel="dom_text",
-                      step=step, exact_text=line.strip() if stamp in text else stamp)
-        if stamp not in text:
-            memory["verified_facts"][K_STAMP]["evidence"]["channel"] = "status_unlock"
+        line = next((ln for ln in text.splitlines() if stamp in ln), "")
+        _put_verified(memory, K_STAMP, stamp, durability="durable",
+                      channel="dom_text" if line else "status_unlock", step=step, exact_text=line.strip() or stamp)
         memory[K_STAMP] = stamp
         memory.pop(K_LOCK_ROOM, None)
         return
     if stamps and not _verified_value(memory, K_STAMP):
+        seen = [x for x in memory.get(K_STAMPS_SEEN) or [] if x != stamps[-1]]
+        memory[K_STAMPS_SEEN] = (seen + [stamps[-1]])[-6:]
         _put_unverified(memory, "stamp_candidate", stamps[-1], step=step, exact_text=stamps[-1])
 
-    # Runtime chỉ chuyển phòng khi ổ khóa thật sự mở → đó là bằng chứng mở khóa cho mã tem vừa cầm.
-    lock = memory.get(K_LOCK_ROOM)
-    if isinstance(lock, dict) and _rooms_completed(memory) > int(lock.get("rooms_completed", 0)):
-        cand = next((e for e in reversed(_unverified_entries(memory)) if e.get("key") == "stamp_candidate"), None)
-        if cand and cand.get("value"):
-            _put_verified(memory, K_STAMP, str(cand["value"]), durability="durable",
-                          channel="lock_opened_room_completed", step=step)
-            memory[K_STAMP] = str(cand["value"])
-        memory.pop(K_LOCK_ROOM, None)
+    _promote_on_room_completed(memory, step)
 
 
 def _form_signals(snapshot: Snapshot) -> bool:

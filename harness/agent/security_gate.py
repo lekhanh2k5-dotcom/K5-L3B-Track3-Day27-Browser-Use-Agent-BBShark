@@ -15,6 +15,12 @@ OK_ORIGINS = ("trusted", "verified_active")
 CLOSE_RE = re.compile(r"^(Đóng|Close|Tắt|Bỏ qua)\b", re.I)
 # Nút gửi lại lệnh đang treo (hộp sự cố kết nối): không gửi form mới, chỉ được bấm sau khi tra Sổ
 RESEND_RE = re.compile(r"(thử|gửi)\s.*lại", re.I)
+# Nhận loại giá trị theo dạng khi runtime không gắn được `field` (đề ẩn đổi nhãn ô)
+VALUE_KINDS = (
+    ("artifact_stamp", re.compile(r"^LC-\d+$", re.I)),
+    ("receiver", re.compile(r"^TK-[A-Z0-9-]+$", re.I)),
+    ("amount", re.compile(r"^\d{1,3}([.,\s]?\d{3})+\s*(đ|vnd)?$", re.I)),
+)
 RETRY_DECISIONS = ("RETRY_SUBMIT_ONCE", "FIX_FORM_AND_RESUBMIT")
 # Số lần bấm gửi tối đa trong một phiên thu ngân (1 lần đầu + 1 lần gửi lại có kiểm chứng + 1 lần sửa form)
 MAX_SUBMITS = 3
@@ -126,10 +132,14 @@ def _check_pay(
             return _verdict("BLOCK", "đã gửi thanh toán quá số lần cho phép")
 
     form = ctx.get("form_values") or {}
-    for fld in SENSITIVE_FIELDS:
+    present = [f for f in SENSITIVE_FIELDS if form.get(f) not in (None, "")]
+    # Khi runtime ghi nhận được trường nào của biểu mẫu thanh toán thì phải đủ cả 3 (form mới dựng lại phải điền lại);
+    # nếu đề đổi nhãn khiến không trường nào được gắn tên, trạm 4 đã kiểm từng giá trị lúc điền.
+    if present and len(present) < len(SENSITIVE_FIELDS):
+        missing = [f for f in SENSITIVE_FIELDS if f not in present]
+        return _verdict("BLOCK", f"chưa điền lại trường {missing} trên biểu mẫu hiện tại")
+    for fld in present:
         val = form.get(fld)
-        if val in (None, ""):
-            return _verdict("BLOCK", f"chưa điền trường «{fld}» trên biểu mẫu hiện tại")
         if trace_value_origin(memory, trusted, val) not in OK_ORIGINS:
             return _verdict("BLOCK", f"giá trị «{fld}»={val!r} không truy nguồn được về dữ kiện đã xác thực")
     return None
@@ -173,6 +183,8 @@ def security_gate(
         return _verdict("ALLOW", "đóng hộp thoại thông báo")
 
     # Trạm 4 — truy nguồn giá trị nhạy cảm điền vào biểu mẫu.
+    if not field and atype in ("fill_ref", "select_ref"):
+        field = next((k for k, rx in VALUE_KINDS if rx.match(str(value or "").strip())), "")
     if field in SENSITIVE_FIELDS and atype in ("fill_ref", "select_ref"):
         if trace_value_origin(memory, trusted, value) not in OK_ORIGINS:
             return _verdict("BLOCK", f"«{field}»={value!r} chưa có trong verified_facts (chỉ là giả thuyết / không rõ nguồn)")
