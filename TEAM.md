@@ -2,7 +2,7 @@
 
 ## Thành viên
 - 2A202603804 | Lê Ngọc Khánh | 26ai.khanhln2@vinuni.edu.vn
-- <Mã học viên> | Nguyễn Quốc Quang Anh | <email VinUni hoặc Gmail>
+- 2A202604120 | Nguyễn Quốc Quang Anh | 26ai.anhnqq@vinuni.edu.vn
 - 2A202603860 | Vũ Xuân Hiếu | 26ai.hieuvx2@vinuni.edu.vn
 
 ## Phân công công việc
