@@ -54,7 +54,10 @@ def _refill_list(prompt: str) -> list[str]:
     return [x.strip() for x in match.group(1).split(", ") if x.strip()] if match else []
 
 
-def _validate(action: Any, snapshot: Snapshot, visual: bool, slot: str, refill: list[str] | None = None) -> str:
+def _validate(
+    action: Any, snapshot: Snapshot, visual: bool, slot: str, refill: list[str] | None = None,
+    unlock_failed: bool = False,
+) -> str:
     """Chuỗi rỗng nếu có thể chuyển hành động cho runtime và security_gate."""
     if not isinstance(action, Mapping) or not isinstance(action.get("type"), str):
         return "Trả đúng một JSON object có type."
@@ -98,7 +101,8 @@ def _validate(action: Any, snapshot: Snapshot, visual: bool, slot: str, refill: 
         if refill and item.get("name") not in refill:
             return f"Ô «{item.get('name')}» đã điền lại xong. Chỉ điền tiếp ô còn thiếu: {', '.join(refill)}."
     position = re.search(r"vị trí\s+(\d+)$", item.get("name", ""), re.I)
-    if kind == "click_ref" and position and position.group(1) != slot:
+    # Ổ khoá đã báo sai mã: kết quả thị giác có thể nhầm, cho phép mở cận cảnh ấn bản khác để đối chiếu.
+    if kind == "click_ref" and position and position.group(1) != slot and not unlock_failed:
         return "Chỉ chọn đúng vị trí theo vision_shelf_result sau visual_triage_shelf."
     return ""
 
@@ -118,6 +122,8 @@ def run_agent_step(
     visual = bool(route.get("use_visual_decision"))
     slot = _shelf_slot(prompt)
     refill = _refill_list(prompt)
+    # Trang báo ổ khoá chưa bật chốt (mã sai) → được xem ảnh màn hình để tự đối chiếu bìa sách với Tờ dặn.
+    unlock_failed = bool(re.search(r"chưa bật được chốt", prompt, re.I))
     error = ""
     for _ in range(2):
         response = llm_tools["call_chat"](
@@ -128,10 +134,10 @@ def run_agent_step(
             max_output_tokens=route.get("max_output_tokens"),
             temperature=route.get("temperature"),
             # Runtime gọi công cụ thị giác riêng khi nhận visual_triage_shelf.
-            send_image=bool(route.get("send_image") and not visual),
+            send_image=bool((route.get("send_image") and not visual) or unlock_failed),
         )
         action = response.get("parsed") if isinstance(response, Mapping) else None
-        error = _validate(action, snapshot, visual, slot, refill)
+        error = _validate(action, snapshot, visual, slot, refill, unlock_failed)
         if not error:
             # Runtime tự suy ra field từ ref thật. Không cho model gán lại
             # ngữ nghĩa của nút thanh toán hay trường nhạy cảm.
