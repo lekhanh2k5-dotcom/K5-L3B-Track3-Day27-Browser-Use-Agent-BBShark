@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import re
 
-from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
 
@@ -71,7 +70,9 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     elif sensitive:
         model, reason = "gemini-3.1-flash-lite", "Đối chiếu giao dịch hoặc quy chế"
     else:
-        model, reason = cheapest_chat_model(), "Đọc giao diện thông thường"
+        # Model rẻ nhất (2.5-flash-lite) đo được có lúc trễ 50–99s/lượt gọi → lượt AI vượt 12 phút.
+        # 3.1-flash-lite trễ ổn định ~3s, chi phí lượt vẫn dưới 1,2 × T₀.
+        model, reason = "gemini-3.1-flash-lite", "Đọc giao diện thông thường"
 
     return {
         "model": model,
