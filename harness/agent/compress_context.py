@@ -1,9 +1,64 @@
-"""Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
+"""Rút gọn prompt của runtime, giữ nguyên bằng chứng và ref đã lọc."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+_LIMIT = 60_000
+_BLOCK = re.compile(
+    r"^<(delegation|progress_log|verified_facts|unverified_hypotheses|route_and_tools)>\n"
+    r"(.*?)\n</\1>$", re.M | re.S
+)
+
+
+def _compact_json(raw: str, *, progress: bool = False) -> str:
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return raw
+    if progress and isinstance(data, dict):
+        tried = data.get("tried_actions_log")
+        if isinstance(tried, list):
+            # Vân tay đã chứa role, name và region. Giữ cả lỗi ở các bước gần đây.
+            data["tried_actions_log"] = [
+                {k: v for k, v in entry.items() if k not in ("name", "region")}
+                if isinstance(entry, dict) and entry.get("fingerprint") else entry
+                for entry in tried[-5:]
+            ]
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def _compact_block(match: re.Match[str]) -> str:
+    tag, raw = match.groups()
+    header = ""
+    if tag == "unverified_hypotheses" and not raw.startswith(("[", "{")):
+        # Runtime đặt cảnh báo riêng ngay trước JSON giả thuyết.
+        header, _, raw = raw.partition("\n")
+        header += "\n"
+    body = _compact_json(raw, progress=tag == "progress_log")
+    return f"<{tag}>\n{header}{body}\n</{tag}>"
+
+
+def _bound(prompt: str) -> str:
+    if len(prompt) <= _LIMIT:
+        return prompt
+    # Ưu tiên bỏ văn bản trang quá dài rồi mới tới các ghi chú cận cảnh.
+    marker = "\n[…đã rút gọn…]\n"
+    for start, end in (("\nvisible_text:\n", "\ninteractive_refs:"),
+                       ("<room_context>", "Các trường đã điền trên biểu mẫu hiện tại:")):
+        head, sep, rest = prompt.partition(start)
+        body, tail_sep, tail = rest.rpartition(end)
+        if sep and tail_sep and len(body) > len(marker):
+            keep = max(0, len(body) - (len(prompt) - _LIMIT) - len(marker))
+            prompt = head + sep + body[:keep] + marker + tail_sep + tail
+            if len(prompt) <= _LIMIT:
+                return prompt
+    # Đầu vào ngoài khuôn hoặc riêng bằng chứng đã vượt trần.
+    half = _LIMIT // 2
+    return prompt[:half] + marker + prompt[-(half - len(marker)):]
 
 
 def compress_context(
@@ -12,27 +67,18 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]` cho `run_agent_step`.
+    if not default_prompt.strip():
+        return "Thiếu quan sát. Trả hành động wait."
+    # Không dựng lại từ snapshot vì runtime đã loại ref bị cổng an ninh chặn.
+    prefix, boundary, current = default_prompt.partition("<current_snapshot>")
+    prefix = _BLOCK.sub(_compact_block, prefix)
+    notes, history_tag, history = prefix.rpartition("Lịch sử hành động gần nhất trong phòng:\n")
+    lines, end, suffix = history.partition("\n</room_context>")
+    if history_tag and end:
+        prefix = notes + history_tag + "\n".join(lines.splitlines()[-5:]) + end + suffix
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
-
-    Bản nền đang chạy (Naive Baseline):
-      Trả nguyên vẹn `default_prompt` do `harness/runtime/runner.py` dựng sẵn. Chạy đúng 100% ngay phút đầu
-      nhưng mang đầy đủ toàn bộ token A11y và lịch sử bước cũ.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Phải trả chuỗi `str` không rỗng và `<= 60.000` ký tự (nếu trả sai kiểu / rỗng / quá dài / ném lỗi,
-        `harness/runtime/harness_hooks.py` sẽ tự cảnh báo và rơi an toàn về `default_prompt`).
-      - Không xóa mất các khối bằng chứng quan trọng (`<delegation>`, `<verified_facts>`, danh sách `refs` hiện tại)
-        khiến mô hình mất thông tin hoặc bịa `ref`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cắt tỉa dòng A11y lặp nhiễu, rút gọn lịch sử hành động cũ chỉ giữ delta gần nhất, hoặc giữ nguyên
-      `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
-      thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
-    """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
-    _ = (snapshot, route, ctx)
-    return default_prompt
+    page, refs_tag, rest = current.rpartition("\ninteractive_refs:\n")
+    refs, closing, suffix = rest.rpartition("\n</current_snapshot>")
+    if refs_tag and closing:
+        current = page + refs_tag + _compact_json(refs) + closing + suffix
+    return _bound(prefix + boundary + current)

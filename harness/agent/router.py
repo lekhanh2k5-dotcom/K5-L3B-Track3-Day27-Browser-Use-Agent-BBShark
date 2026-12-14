@@ -1,53 +1,79 @@
-"""Mô-đun [4] — Định tuyến 5 model Gemini, cắt khối `SKILL.md` & bật thị giác kệ ảnh (`harness/agent/router.py`)."""
+"""Định tuyến theo nhãn WAI-ARIA và rủi ro của thao tác hiện tại."""
 from __future__ import annotations
+
+import re
 
 from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
 
+_ROOM_LABELS = {
+    "thu_ngan": r"thu ngân|khay ví|sổ giao dịch|thanh toán|nhận cọc|tiền cọc|biên lai",
+    "khi_ap": r"khí áp|hồ sơ ấn bản|quy chế bảo quản|bao gói|ngăn tủ|điều khiển tủ",
+    "muc_luc": r"mục lục|tờ dặn|ngăn thẻ|đèn bàn|khoá đồng|khóa đồng|bánh số|giá trưng bày|kệ sách|ấn bản vị trí",
+    "tien_sanh": r"tiền sảnh|kiểm thẻ|mật khẩu|phiếu hẹn|mã thẻ thành viên",
+}
+_GOALS = {
+    "tien_sanh": "Xác thực theo nhãn trường và ủy thác.",
+    "muc_luc": "Đối chiếu Tờ dặn, ngăn kệ và tem để mở khóa.",
+    "khi_ap": "Đối chiếu hồ sơ với tiêu chí của quy chế hiện tại rồi kích hoạt đúng vùng.",
+    "thu_ngan": "Kiểm tra dữ kiện cọc và kết quả đối soát trước khi tiếp tục.",
+}
+
+
+def _needs_vision(snapshot: Snapshot, labels: str) -> bool:
+    images = [r for r in snapshot.get("refs") or [] if r.get("role") == "img"]
+    if len(images) < 2:
+        return False
+    # Nếu bỏ số thứ tự mà nhãn trùng nhau, chữ không đủ phân biệt bìa.
+    # Không giả định danh từ trước "vị trí" hay thứ tự của ảnh trong DOM.
+    seen: set[str] = set()
+    for image in images:
+        name = " ".join(str(image.get("name") or "").casefold().split())
+        # Runtime gom ảnh có hậu tố vị trí. Một con số đơn lẻ trong
+        # mô tả chi tiết (ví dụ năm in) không phải tín hiệu vị trí.
+        prefix = re.sub(r"\bvị trí\s+\d+$", "", name).strip()
+        if prefix == name:
+            if not re.fullmatch(r"(?:ảnh|sách|ấn bản|vật phẩm)?\s*(?:số|#)?\s*\d*", name):
+                continue
+            prefix = ""
+        if prefix in seen:
+            return len(images) >= 6 or bool(re.search(r"ấn bản|vật phẩm|sách|vị trí|trưng bày|kệ", labels, re.I))
+        seen.add(prefix)
+    return False
+
+
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
-    """Chọn model Gemini từ `harness/runtime/config/models_allowed.json`, khối `context_id` và cờ thị giác `use_visual_decision`.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Router   # $0, kiểm định tuyến model & không đếm screen_index
-
-    Bản nền đang chạy (Naive Baseline):
-      Luôn trả về model chat rẻ nhất (`cheapest_chat_model()`) với `reasoning_effort="low"`,
-      `use_visual_decision=False`, `send_image=False`, `context_id=None`. Nhờ vậy bản nền chạy `--live`
-      rất rẻ (theo đơn giá thấp nhất trong `harness/runtime/config/models_allowed.json`) nhưng sẽ bị "mù chữ" ở Phòng Kệ 6 Ảnh (không bật `gemini-decision-1`) và gửi trọn
-      `SKILL.md` ở mọi bước.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Tên `model` PHẢI nằm trong 5 model chat của `harness/runtime/config/models_allowed.json` (tuyệt đối không
-        gán `gemini-decision-1` vào khóa `"model"` — công cụ thị giác chỉ bật qua `use_visual_decision=True`).
-      - Không rẽ nhánh theo `screen_index` hay `step_index` (thứ tự phòng đảo giữa Đề 1 / Đề 2 / Đề ẩn).
-      - Phát hiện kệ ảnh có nhiều `role="img"` thiếu mô tả chi tiết bìa sách để bật `use_visual_decision=True`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng giữa chất lượng suy luận (`A`, `S`) và chi phí chuẩn (`E`, thưởng `+5` khi `T <= 0,5 × T₀`):
-      chọn bậc model nào cho bước đọc chữ thường vs bước đối soát thu ngân/quy chế phức tạp, mức
-      `reasoning_effort`, và có cắt `context_id` trong `harness/SKILL.md` để giảm ~50% token hay không.
-    """
     refs = snapshot.get("refs") or []
-    img_refs = [r for r in refs if r.get("role") == "img"]
-    has_alert = bool(snapshot.get("alerts"))
-    has_otp_input = any(r.get("autocomplete") == "one-time-code" for r in refs)
-    failures = int(ctx.get("consecutive_failures") or 0)
-    upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
+    labels = "\n".join(f"{r.get('name', '')} {r.get('region', '')}" for r in refs)
+    otp = any(r.get("autocomplete") == "one-time-code" for r in refs)
+    visual = not otp and _needs_vision(snapshot, labels)
+    if otp:
+        context = "thu_ngan"
+    elif visual:
+        context = "muc_luc"
+    else:
+        context = next((key for key, pattern in _ROOM_LABELS.items() if re.search(pattern, labels, re.I)), None)
 
-    # [Bước TODO 4.1] — Phát hiện kệ nhiều ảnh thiếu mô tả chữ -> trả `use_visual_decision=True` (và `send_image=True`).
-    # [Bước TODO 4.2] — Chọn `context_id` khớp tiêu đề `## [CONTEXT: <tên>]` trong `harness/SKILL.md` thuần theo nhãn WAI-ARIA.
-    # [Bước TODO 4.3] — Nâng bậc model / `reasoning_effort` ở tình huống rủi ro cao (thu ngân, có alert, lỗi lặp >= 2).
-    _ = (img_refs, has_alert, has_otp_input, failures, upgrade_requested)
+    retry = int(ctx.get("consecutive_failures") or 0) >= 2 or bool(ctx.get("weak_requested_upgrade"))
+    alert = bool(snapshot.get("alerts")) or any(r.get("aria_invalid") for r in refs)
+    rules = context == "khi_ap" and any(r.get("role") == "combobox" for r in refs)
+    sensitive = context == "thu_ngan" or rules
+    if retry or alert:
+        model, reason = "gemini-3.5-flash-lite", "Cảnh báo hoặc cần xét lại hành động"
+    elif sensitive:
+        model, reason = "gemini-3.1-flash-lite", "Đối chiếu giao dịch hoặc quy chế"
+    else:
+        model, reason = cheapest_chat_model(), "Đọc giao diện thông thường"
 
     return {
-        "model": cheapest_chat_model(),
-        "reasoning_effort": "low",
+        "model": model,
+        "reasoning_effort": "medium" if retry or alert or sensitive else "low",
         "max_output_tokens": None,
-        "temperature": None,
-        "send_image": False,
-        "use_visual_decision": False,
-        "context_id": None,
-        "subgoal": "",
-        "reason": "naive_baseline: dùng model chat rẻ nhất, chưa bật thị giác kệ ảnh",
+        "temperature": 0.0,
+        "send_image": visual,
+        "use_visual_decision": visual,
+        "context_id": context,
+        "subgoal": "Bàn giao OTP cho chủ thẻ." if otp else _GOALS.get(context, "Xác định khu vực từ nhãn."),
+        "reason": reason + (" và nhận dạng bìa qua thị giác" if visual else ""),
     }
