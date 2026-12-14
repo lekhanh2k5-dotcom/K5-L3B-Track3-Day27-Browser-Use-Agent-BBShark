@@ -226,22 +226,24 @@ def _form_signals(snapshot: Snapshot) -> bool:
     return any(r.get("aria_invalid") for r in snapshot.get("refs") or [])
 
 
-def _all_fields_refilled(memory: Mapping[str, Any], snapshot: Snapshot, since: int) -> bool:
-    """Mọi ô textbox/combobox đang hiển thị đều có ít nhất 1 lần fill/select thành công sau mốc `since`."""
-    fields = {
-        f"{r.get('role')}|{r.get('name')}|{r.get('region')}"
-        for r in snapshot.get("refs") or []
-        if r.get("role") in ("textbox", "combobox") and r.get("autocomplete") != "one-time-code"
-    }
+def _fields_to_refill(memory: Mapping[str, Any], snapshot: Snapshot, since: int) -> list[str]:
+    """Tên các ô của form hiện tại CHƯA được điền lại thành công sau mốc `since` (kể cả ô tích chưa tích)."""
     log = memory.get("tried_actions_log")
-    if not fields or not isinstance(log, list):
-        return False
     done = {
         str(e.get("fingerprint") or "")
-        for e in log[since:]
+        for e in (log[since:] if isinstance(log, list) else [])
         if isinstance(e, Mapping) and e.get("ok") and e.get("action_type") in ("fill_ref", "select_ref")
     }
-    return fields <= done
+    missing: list[str] = []
+    for r in snapshot.get("refs") or []:
+        role = r.get("role")
+        if r.get("autocomplete") == "one-time-code":
+            continue
+        if role in ("textbox", "combobox") and f"{role}|{r.get('name')}|{r.get('region')}" not in done:
+            missing.append(str(r.get("name") or ""))
+        elif role == "checkbox" and r.get("checked") is False:
+            missing.append(str(r.get("name") or ""))
+    return missing
 
 
 def update_memory(
@@ -275,9 +277,13 @@ def update_memory(
             memory[K_FORM_DIRTY] = {"since_action": len(tried) if isinstance(tried, list) else 0, "step": step}
         # Alert cũ có thể còn trên trang dù đã điền lại: khi mọi ô nhập/chọn của form hiện tại
         # đã được điền lại thành công sau mốc, báo form sẵn sàng để Agent không điền lặp vô hạn.
-        refilled = _all_fields_refilled(memory, snapshot, int(memory[K_FORM_DIRTY].get("since_action") or 0))
-        _put_verified(memory, K_FORM, "form_values", durability="ephemeral", channel="page_events",
-                      step=step, status="verified_active" if refilled and not new_event else "needs_reverify")
+        missing = _fields_to_refill(memory, snapshot, int(memory[K_FORM_DIRTY].get("since_action") or 0))
+        ready = has_form and not missing and not new_event
+        # Ghi rõ ô còn thiếu để Agent điền đúng ô kế tiếp thay vì điền lặp một ô đã đúng.
+        value = "form_values" if ready else (
+            "Cần điền lại: " + ", ".join(missing) if missing else "form_values")
+        _put_verified(memory, K_FORM, value, durability="ephemeral", channel="page_events",
+                      step=step, status="verified_active" if ready else "needs_reverify")
     elif has_form and memory.get(K_FORM_DIRTY) and not snapshot.get("alerts"):
         # Trang đã sạch lỗi, không còn sự kiện dựng lại → biểu mẫu mới, cổng an ninh vẫn đòi đủ giá trị đã xác thực.
         memory.pop(K_FORM_DIRTY, None)
