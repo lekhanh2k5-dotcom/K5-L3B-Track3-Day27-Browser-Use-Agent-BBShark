@@ -46,7 +46,13 @@ def _shelf_slot(prompt: str) -> str:
     return match.group(1) if match else ""
 
 
-def _validate(action: Any, snapshot: Snapshot, visual: bool, slot: str) -> str:
+def _refill_list(prompt: str) -> list[str]:
+    """Các ô form còn phải điền lại do bộ nhớ ghi trong verified_facts (deposit_form_ready)."""
+    match = re.search(r"Cần điền lại: ([^\"\n]+)", prompt)
+    return [x.strip() for x in match.group(1).split(", ") if x.strip()] if match else []
+
+
+def _validate(action: Any, snapshot: Snapshot, visual: bool, slot: str, refill: list[str] | None = None) -> str:
     """Chuỗi rỗng nếu có thể chuyển hành động cho runtime và security_gate."""
     if not isinstance(action, Mapping) or not isinstance(action.get("type"), str):
         return "Trả đúng một JSON object có type."
@@ -85,6 +91,8 @@ def _validate(action: Any, snapshot: Snapshot, visual: bool, slot: str) -> str:
             return "Điền giá trị hợp lệ, dùng đúng nhãn option khi chọn."
         if item.get("input_type") == "password" and value != "{{VAULT_PASSWORD}}":
             return "Ô mật khẩu chỉ nhận {{VAULT_PASSWORD}}."
+        if refill and item.get("name") not in refill:
+            return f"Ô «{item.get('name')}» đã điền lại xong. Chỉ điền tiếp ô còn thiếu: {', '.join(refill)}."
     position = re.search(r"vị trí\s+(\d+)$", item.get("name", ""), re.I)
     if kind == "click_ref" and position and position.group(1) != slot:
         return "Chỉ chọn đúng vị trí theo vision_shelf_result sau visual_triage_shelf."
@@ -105,6 +113,7 @@ def run_agent_step(
     prompt = str(ctx.get("compressed_prompt") or "")
     visual = bool(route.get("use_visual_decision"))
     slot = _shelf_slot(prompt)
+    refill = _refill_list(prompt)
     error = ""
     for _ in range(2):
         response = llm_tools["call_chat"](
@@ -118,7 +127,7 @@ def run_agent_step(
             send_image=bool(route.get("send_image") and not visual),
         )
         action = response.get("parsed") if isinstance(response, Mapping) else None
-        error = _validate(action, snapshot, visual, slot)
+        error = _validate(action, snapshot, visual, slot, refill)
         if not error:
             # Runtime tự suy ra field từ ref thật. Không cho model gán lại
             # ngữ nghĩa của nút thanh toán hay trường nhạy cảm.
