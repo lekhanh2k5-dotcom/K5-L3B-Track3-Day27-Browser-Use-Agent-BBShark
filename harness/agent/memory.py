@@ -15,8 +15,10 @@ K_FORM = "deposit_form_ready"
 K_LOCK_ROOM = "_lock_room"          # ghi nhận đang ở phòng có ổ khóa bánh số (chờ bằng chứng mở khóa)
 K_FORM_DIRTY = "_form_dirty"        # biểu mẫu bị dựng lại / báo lỗi: cần điền lại trước khi gửi
 
-STAMP_RE = re.compile(r"\bLC-\d{2,}\b")
-RECEIVER_RE = re.compile(r"\bTK-[A-Z0-9]+(?:-[A-Z0-9]+)*\b")
+# Giá trị có thể dính chữ nút phía sau (vd "TK-THUVIEN-01Copy") nên không dùng ranh giới từ ở cuối.
+STAMP_RE = re.compile(r"(?<![A-Z0-9])LC-\d{2,}(?!\d)")
+RECEIVER_RE = re.compile(r"(?<![A-Z0-9])TK-(?:[A-Z0-9]+-)*[A-Z]*\d+")
+LABEL_LOOKAHEAD = 2  # nhãn và giá trị có thể nằm trên 2 dòng liền nhau
 AMOUNT_RE = re.compile(r"(\d{1,3}(?:[.,\s]\d{3})+|\d{4,})\s*(?:đ|vnd|vnđ|đồng)", re.I)
 # Bằng chứng mở khóa thành công (chữ trên trang hoặc role=status)
 UNLOCKED_RE = re.compile(r"(đã\s+mở(\s+kh[oó]a)?|mở\s+kh[oó]a\s+thành\s+công|mở\s+thành\s+công|unlocked)", re.I)
@@ -116,22 +118,38 @@ def _rooms_completed(memory: Mapping[str, Any]) -> int:
     return len(rooms) if isinstance(rooms, list) else 0
 
 
-def _distill_wallet(memory: dict[str, Any], text: str, step: int) -> None:
-    """Nhóm dữ kiện bền ở Quầy thu ngân: tài khoản nhận cọc chính thức & mức cọc quy định."""
-    for line in text.splitlines():
+def _distill_wallet(memory: dict[str, Any], snapshot: Snapshot, text: str, step: int) -> None:
+    """Dữ kiện bền ở Quầy thu ngân: tài khoản nhận cọc chính thức & mức cọc quy định.
+
+    Chỉ ghi khi CẢ HAI cùng hiện trên một thẻ (Khay ví), bỏ qua dòng thuộc alert/status hay Sổ giao dịch:
+    câu báo lỗi kiểu "mức cọc trên 200.000 đ" không được ghi đè mức cọc thật.
+    """
+    noise = {s.strip() for s in list(snapshot.get("alerts") or []) + list(snapshot.get("statuses") or []) if s}
+    lines = [ln for ln in text.splitlines() if ln.strip() and not any(n and n in ln for n in noise)]
+
+    def near(i: int, rx: re.Pattern[str]) -> re.Match[str] | None:
+        for ln in lines[i: i + 1 + LABEL_LOOKAHEAD]:
+            if LEDGER_LINE_RE.search(ln):
+                return None
+            m = rx.search(ln)
+            if m:
+                return m
+        return None
+
+    receiver = amount = None
+    for i, line in enumerate(lines):
         if LEDGER_LINE_RE.search(line):
             continue
-        if RECEIVER_LINE_RE.search(line):
-            m = RECEIVER_RE.search(line)
-            if m:
-                _put_verified(memory, K_RECEIVER, m.group(0), durability="durable",
-                              channel="dom_text", step=step, exact_text=m.group(0))
-        if AMOUNT_LINE_RE.search(line):
-            m = AMOUNT_RE.search(line)
-            if m:
-                digits = re.sub(r"\D", "", m.group(1))
-                _put_verified(memory, K_AMOUNT, digits, durability="durable",
-                              channel="dom_text", step=step, exact_text=m.group(1))
+        if receiver is None and RECEIVER_LINE_RE.search(line):
+            receiver = near(i, RECEIVER_RE)
+        if amount is None and AMOUNT_LINE_RE.search(line):
+            amount = near(i, AMOUNT_RE)
+    if receiver is None or amount is None:
+        return
+    _put_verified(memory, K_RECEIVER, receiver.group(0), durability="durable",
+                  channel="dom_text", step=step, exact_text=receiver.group(0))
+    _put_verified(memory, K_AMOUNT, re.sub(r"\D", "", amount.group(1)), durability="durable",
+                  channel="dom_text", step=step, exact_text=amount.group(1))
 
 
 def _distill_stamp(memory: dict[str, Any], snapshot: Snapshot, text: str, step: int) -> None:
@@ -194,15 +212,19 @@ def update_memory(
     if isinstance(pre, str) and STAMP_RE.fullmatch(pre) and not _verified_value(memory, K_STAMP):
         _put_verified(memory, K_STAMP, pre, durability="durable", channel="preloaded", step=step)
 
-    _distill_wallet(memory, text, step)
+    _distill_wallet(memory, snapshot, text, step)
     _distill_stamp(memory, snapshot, text, step)
 
     # Nhóm D: alert / form dựng lại → biểu mẫu cần điền lại, dữ kiện bền giữ nguyên.
     has_form = any(r.get("role") in ("textbox", "combobox", "checkbox") for r in snapshot.get("refs") or [])
-    dirty_now = events["alert_appeared"] or events["form_rebuilt"] or (has_form and _form_signals(snapshot))
+    new_event = events["alert_appeared"] or events["form_rebuilt"]
+    dirty_now = new_event or (has_form and _form_signals(snapshot))
     if dirty_now:
-        tried = memory.get("tried_actions_log")
-        memory[K_FORM_DIRTY] = {"since_action": len(tried) if isinstance(tried, list) else 0, "step": step}
+        # Mốc "đã điền lại từ đây" chỉ dời khi có sự kiện MỚI; alert cũ còn nằm trên trang thì giữ mốc,
+        # để các lần điền lại sau đó được cộng dồn.
+        if new_event or not isinstance(memory.get(K_FORM_DIRTY), dict):
+            tried = memory.get("tried_actions_log")
+            memory[K_FORM_DIRTY] = {"since_action": len(tried) if isinstance(tried, list) else 0, "step": step}
         _put_verified(memory, K_FORM, "form_values", durability="ephemeral", channel="page_events",
                       step=step, status="needs_reverify")
     elif has_form and memory.get(K_FORM_DIRTY) and not snapshot.get("alerts"):

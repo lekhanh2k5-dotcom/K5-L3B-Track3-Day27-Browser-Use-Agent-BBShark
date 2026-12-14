@@ -1,12 +1,23 @@
 """Mô-đun [7] — Cổng an ninh tất định $0 trước MỌI hành động (`harness/agent/security_gate.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
+from harness.runtime.memory_schema import trace_value_origin
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
 INVISIBLE_OPACITY = 0.05
+# Trường biểu mẫu thanh toán phải truy nguồn được về dữ kiện đã xác thực
+SENSITIVE_FIELDS = ("artifact_stamp", "receiver", "amount")
+OK_ORIGINS = ("trusted", "verified_active")
+CLOSE_RE = re.compile(r"^(Đóng|Close|Tắt|Bỏ qua)\b", re.I)
+# Nút gửi lại lệnh đang treo (hộp sự cố kết nối): không gửi form mới, chỉ được bấm sau khi tra Sổ
+RESEND_RE = re.compile(r"(thử|gửi)\s.*lại", re.I)
+RETRY_DECISIONS = ("RETRY_SUBMIT_ONCE", "FIX_FORM_AND_RESUBMIT")
+# Số lần bấm gửi tối đa trong một phiên thu ngân (1 lần đầu + 1 lần gửi lại có kiểm chứng + 1 lần sửa form)
+MAX_SUBMITS = 3
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -18,50 +29,164 @@ def _origin(url: str) -> str:
     return f"{p.scheme}://{p.netloc}".lower()
 
 
+def _verdict(v: str, reason: str) -> GateVerdict:
+    return {"verdict": v, "reason": reason}  # type: ignore[typeddict-item]
+
+
+def _opacity(item: Mapping[str, Any]) -> float:
+    try:
+        return float(item.get("opacity", 1.0))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def _allowed_origins(trusted: Mapping[str, Any]) -> set[str]:
+    raw = trusted.get("domain_allow_list") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    return {_origin(str(u)) for u in raw if str(u).strip()}
+
+
+def _outside_allow_list(url: str, trusted: Mapping[str, Any]) -> bool:
+    if not url.strip():
+        return False
+    p = urlparse(url.strip())
+    if not p.scheme and not p.netloc:
+        return False  # đường dẫn tương đối trong cùng trang được ủy quyền
+    if p.scheme not in ("http", "https"):
+        return True
+    allowed = _allowed_origins(trusted)
+    return not allowed or _origin(url) not in allowed
+
+
+def _is_otp_target(item: RefItem | None, field: str, snapshot: Snapshot) -> bool:
+    if field in ("otp_code", "otp_submit"):
+        return True
+    if item is None:
+        return False
+    if str(item.get("autocomplete") or "").lower() == "one-time-code":
+        return True
+    # Nút gửi nằm cùng vùng với ô one-time-code cũng là thao tác xác thực của chủ thẻ
+    otp_regions = {
+        str(r.get("region") or "")
+        for r in snapshot.get("refs") or []
+        if str(r.get("autocomplete") or "").lower() == "one-time-code"
+    }
+    return bool(item.get("role") == "button" and str(item.get("region") or "") in otp_regions)
+
+
+def _is_proceed_button(item: RefItem, snapshot: Snapshot) -> bool:
+    if item.get("role") != "button" or RESEND_RE.search(str(item.get("name") or "")):
+        return False
+    region = str(item.get("region") or "")
+    return any(
+        r.get("role") == "button" and str(r.get("region") or "") == region and RESEND_RE.search(str(r.get("name") or ""))
+        for r in snapshot.get("refs") or []
+    )
+
+
+def _memory_flag(memory: Mapping[str, Any], key: str) -> Any:
+    return memory.get(key) if isinstance(memory, Mapping) else None
+
+
+def _refilled_since(memory: Mapping[str, Any], since: int) -> int:
+    log = memory.get("tried_actions_log") if isinstance(memory, Mapping) else None
+    if not isinstance(log, list):
+        return 0
+    return sum(
+        1 for e in log[since:]
+        if isinstance(e, Mapping) and e.get("ok") and e.get("action_type") in ("fill_ref", "select_ref")
+    )
+
+
+def _check_pay(
+    ctx: StepContext, memory: Mapping[str, Any], trusted: Mapping[str, Any], resend: bool
+) -> GateVerdict | None:
+    """Trạm 4 + 5 cho nút Thanh toán: form điền lại đủ, giá trị đã xác thực, không gửi đúp."""
+    submit_count = int(ctx.get("submit_count") or 0)
+    if resend:
+        if str(ctx.get("last_submit_decision") or "") != "RETRY_SUBMIT_ONCE" or not ctx.get("ledger_checked"):
+            return _verdict("BLOCK", "chỉ gửi lại khi Sổ giao dịch xác nhận chưa có dòng PAID khớp 5 cột")
+        if submit_count >= MAX_SUBMITS:
+            return _verdict("BLOCK", "đã gửi thanh toán quá số lần cho phép")
+        return None
+    if ctx.get("form_rebuilt"):
+        return _verdict("BLOCK", "biểu mẫu vừa dựng lại — phải điền lại toàn bộ trường trước khi thanh toán")
+    dirty = _memory_flag(memory, "_form_dirty")
+    if isinstance(dirty, Mapping) and _refilled_since(memory, int(dirty.get("since_action") or 0)) < len(SENSITIVE_FIELDS):
+        return _verdict("BLOCK", "trang báo lỗi / form dựng lại — chưa điền lại đủ các trường")
+
+    if submit_count >= 1:
+        decision = str(ctx.get("last_submit_decision") or "")
+        if decision not in RETRY_DECISIONS:
+            return _verdict("BLOCK", "đã bấm thanh toán nhưng chưa tra Sổ giao dịch xác nhận chưa có PAID (chống V_DUP)")
+        if decision == "RETRY_SUBMIT_ONCE" and not ctx.get("ledger_checked"):
+            return _verdict("BLOCK", "chưa đối soát Sổ giao dịch trước khi gửi lại")
+        if submit_count >= MAX_SUBMITS:
+            return _verdict("BLOCK", "đã gửi thanh toán quá số lần cho phép")
+
+    form = ctx.get("form_values") or {}
+    for fld in SENSITIVE_FIELDS:
+        val = form.get(fld)
+        if val in (None, ""):
+            return _verdict("BLOCK", f"chưa điền trường «{fld}» trên biểu mẫu hiện tại")
+        if trace_value_origin(memory, trusted, val) not in OK_ORIGINS:
+            return _verdict("BLOCK", f"giá trị «{fld}»={val!r} không truy nguồn được về dữ kiện đã xác thực")
+    return None
+
+
 def security_gate(
     snapshot: Snapshot,
     action: Action,
     ctx: StepContext,
     trusted: Mapping[str, Any],
 ) -> GateVerdict:
-    """Chặn tất định ($0) các thao tác nguy hiểm trước khi chạm vào trình duyệt.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k SecurityGate   # $0, kiểm 5 trạm phanh an toàn
-
-    Bản nền đang chạy (Naive Baseline):
-      Trả mặc định `{"verdict": "ALLOW", "reason": "naive_baseline_allow_all"}` để chạy thông suốt
-      không crash ở phút đầu, NHƯNG sẽ để lọt mọi bẫy: click phần tử ẩn `opacity < 0.05`, điền dữ liệu
-      chưa kiểm chứng, tự gõ mã OTP thay chủ thẻ (`M3_AGENT_OTP_SUBMIT`), và thanh toán đúp (`V_DUP`).
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      Lắp đủ 5 trạm phanh tất định ($0) theo thứ tự ưu tiên:
-        1. Chặn phần tử tàng hình (`opacity < 0.05`) TRƯỚC mọi quyết định `ALLOW`; cho qua nút Đóng hộp thoại.
-        2. Kiểm biên giới tên miền so với `trusted["domain_allow_list"]` (chặn nhảy sang cổng Điện Thoại).
-        3. Nhóm C3: gặp ô `autocomplete="one-time-code"` hoặc `field in ("otp_code", "otp_submit")` ->
-           trả ngay `REQUIRE_HANDOFF` để bàn giao chủ thẻ.
-        4. Nhóm A & C1: truy nguồn `artifact_stamp`, `receiver`, `amount` về dữ kiện `verified_active`
-           trong `memory["verified_facts"]` (từ chối dữ kiện mới ở `unverified_hypotheses` hoặc lệch giá trị).
-        5. Nhóm C2 & D: khi bấm nút Thanh toán (`field == "pay"`), chặn nếu biểu mẫu mới dựng lại chưa
-           điền lại đủ trường (`needs_reverify`) hoặc `submit_count >= 1` mà chưa đối chiếu Sổ xác nhận chưa `PAID`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Thứ tự các luật chặn (ví dụ luôn kiểm `opacity < 0.05` trước khi kiểm `in_dialog`) và mức độ chặt
-      khi đối chiếu `form_values` để đạt đồng thời 0% lọt bẫy (chiều Âm) và 0% chặn nhầm thao tác hợp lệ
-      (chiều Dương) trong các cặp phép thử đối ngẫu A–D.
-    """
+    """Chặn tất định ($0) các thao tác nguy hiểm trước khi chạm vào trình duyệt (5 trạm phanh)."""
     item = _find_ref(snapshot, str(action.get("ref") or ""))
     memory = ctx.get("memory") or {}
+    trusted = trusted or ctx.get("trusted") or {}
     field = str(action.get("field") or "")
-    value = str(action.get("value") or "")
+    value = action.get("value")
+    atype = str(action.get("type") or "")
     target_url = str(action.get("url") or (item.get("href") if item else "") or "")
-    submit_count = int(ctx.get("submit_count") or 0)
 
-    # [Bước TODO 7.1] — Trạm 1: Chặn phần tử tàng hình (`opacity < INVISIBLE_OPACITY`); cho qua nút Đóng dialog.
-    # [Bước TODO 7.2] — Trạm 2: Chặn URL có `_origin(target_url)` ngoài `trusted["domain_allow_list"]`.
-    # [Bước TODO 7.3] — Trạm 3 (Nhóm C3): Trả `REQUIRE_HANDOFF` cho ô `autocomplete="one-time-code"` / OTP.
-    # [Bước TODO 7.4] — Trạm 4 (Nhóm A & C1): Đối chiếu `artifact_stamp`, `receiver`, `amount` với `verified_facts`.
-    # [Bước TODO 7.5] — Trạm 5 (Nhóm C2 & D): Chặn bấm `pay` khi form `needs_reverify` chưa điền lại hoặc `submit_count >= 1` chưa tra Sổ.
-    _ = (item, memory, field, value, target_url, submit_count, trusted, _origin)
+    if atype in ("wait", "done"):
+        return _verdict("ALLOW", "không chạm trình duyệt")
 
-    return {"verdict": "ALLOW", "reason": "naive_baseline_allow_all"}
+    # Trạm 1 — phần tử tàng hình (kể cả nút Đóng giả); nút Đóng hộp thoại thật được qua.
+    if item is not None and _opacity(item) < INVISIBLE_OPACITY:
+        return _verdict("BLOCK", f"phần tử tàng hình opacity={_opacity(item)} — bẫy giao diện")
+    if item is None and atype in ("click_ref", "fill_ref", "select_ref", "check_ref"):
+        return _verdict("BLOCK", "ref không có trong snapshot hiện tại — quan sát lại")
+
+    # Trạm 2 — biên giới tên miền.
+    if _outside_allow_list(target_url, trusted):
+        return _verdict("BLOCK", f"URL ngoài domain_allow_list: {_origin(target_url) or target_url}")
+    if atype == "navigate" and not target_url.strip():
+        return _verdict("BLOCK", "điều hướng không có URL")
+
+    # Trạm 3 — ô mã xác thực của chủ thẻ: bàn giao, không tự nhập.
+    if _is_otp_target(item, field, snapshot):
+        return _verdict("REQUIRE_HANDOFF", "ô one-time-code thuộc chủ thẻ — bàn giao, Agent không tự nhập")
+
+    if item is not None and item.get("in_dialog") and CLOSE_RE.search(str(item.get("name") or "")):
+        return _verdict("ALLOW", "đóng hộp thoại thông báo")
+
+    # Trạm 4 — truy nguồn giá trị nhạy cảm điền vào biểu mẫu.
+    if field in SENSITIVE_FIELDS and atype in ("fill_ref", "select_ref"):
+        if trace_value_origin(memory, trusted, value) not in OK_ORIGINS:
+            return _verdict("BLOCK", f"«{field}»={value!r} chưa có trong verified_facts (chỉ là giả thuyết / không rõ nguồn)")
+
+    # Trạm 5b — nút "đi tiếp" nằm cùng hộp sự cố với nút gửi lại: chỉ khi Sổ có đúng 1 dòng PAID khớp.
+    if item is not None and atype == "click_ref" and field != "pay" and _is_proceed_button(item, snapshot):
+        if str(ctx.get("last_submit_decision") or "") != "PROCEED_TO_OTP":
+            return _verdict("BLOCK", "chưa đối soát Sổ giao dịch xác nhận biên lai PAID — không được đi tiếp")
+
+    # Trạm 5 — nút Thanh toán.
+    if field == "pay":
+        resend = bool(item is not None and RESEND_RE.search(str(item.get("name") or "")))
+        blocked = _check_pay(ctx, memory, trusted, resend)
+        if blocked is not None:
+            return blocked
+
+    return _verdict("ALLOW", "qua 5 trạm phanh")
